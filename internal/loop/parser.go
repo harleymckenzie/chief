@@ -31,6 +31,16 @@ const (
 	EventError
 	// EventRetrying is emitted when retrying after a crash.
 	EventRetrying
+	// EventTeamWorkerStarted is emitted when a team worker starts.
+	EventTeamWorkerStarted
+	// EventTeamWorkerComplete is emitted when a team worker completes all assigned stories.
+	EventTeamWorkerComplete
+	// EventTeamMerging is emitted when team branches are being merged.
+	EventTeamMerging
+	// EventTeamMergeComplete is emitted when all team branches are merged successfully.
+	EventTeamMergeComplete
+	// EventTeamMergeConflict is emitted when a team branch merge has conflicts.
+	EventTeamMergeConflict
 )
 
 // String returns the string representation of an EventType.
@@ -56,6 +66,16 @@ func (e EventType) String() string {
 		return "Error"
 	case EventRetrying:
 		return "Retrying"
+	case EventTeamWorkerStarted:
+		return "TeamWorkerStarted"
+	case EventTeamWorkerComplete:
+		return "TeamWorkerComplete"
+	case EventTeamMerging:
+		return "TeamMerging"
+	case EventTeamMergeComplete:
+		return "TeamMergeComplete"
+	case EventTeamMergeConflict:
+		return "TeamMergeConflict"
 	default:
 		return "Unknown"
 	}

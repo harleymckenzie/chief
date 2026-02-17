@@ -13,6 +13,7 @@ const configFile = ".chief/config.yaml"
 type Config struct {
 	Worktree   WorktreeConfig   `yaml:"worktree"`
 	OnComplete OnCompleteConfig `yaml:"onComplete"`
+	Team       TeamConfig       `yaml:"team"`
 }
 
 // WorktreeConfig holds worktree-related settings.
@@ -24,6 +25,12 @@ type WorktreeConfig struct {
 type OnCompleteConfig struct {
 	Push     bool `yaml:"push"`
 	CreatePR bool `yaml:"createPR"`
+}
+
+// TeamConfig holds team/parallel execution settings.
+type TeamConfig struct {
+	Enabled    bool `yaml:"enabled"`
+	MaxWorkers int  `yaml:"maxWorkers"` // 0 = auto (min of incomplete stories, 4)
 }
 
 // Default returns a Config with zero-value defaults.

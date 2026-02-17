@@ -253,3 +253,57 @@ func parseConflicts(repoDir string) []string {
 	}
 	return conflicts
 }
+
+// CreateWorkerWorktree creates a worktree for a team worker at .chief/worktrees/{prd}-worker-{N}/
+// with branch chief/{prd}-worker-{N}. Returns the worktree path and branch name.
+func CreateWorkerWorktree(baseDir, prdName string, workerIndex int) (string, string, error) {
+	workerName := fmt.Sprintf("%s-worker-%d", prdName, workerIndex)
+	worktreePath := filepath.Join(baseDir, ".chief", "worktrees", workerName)
+	branch := fmt.Sprintf("chief/%s", workerName)
+
+	if err := CreateWorktree(baseDir, worktreePath, branch); err != nil {
+		return "", "", fmt.Errorf("failed to create worker worktree: %w", err)
+	}
+
+	return worktreePath, branch, nil
+}
+
+// MergeResult represents the result of merging a single worker branch.
+type MergeResult struct {
+	Branch    string
+	Success   bool
+	Conflicts []string
+	Error     error
+}
+
+// MergeWorkerBranches merges worker branches into the target branch sequentially.
+// It checks out the target branch first, then merges each worker branch one at a time.
+// On conflict, it aborts that merge and records the conflict but continues with remaining branches.
+func MergeWorkerBranches(repoDir, targetBranch string, workerBranches []string) ([]MergeResult, error) {
+	// Checkout the target branch
+	cmd := exec.Command("git", "checkout", targetBranch)
+	cmd.Dir = repoDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("failed to checkout %s: %s", targetBranch, strings.TrimSpace(string(out)))
+	}
+
+	results := make([]MergeResult, 0, len(workerBranches))
+	for _, branch := range workerBranches {
+		conflicts, err := MergeBranch(repoDir, branch)
+		if err != nil {
+			results = append(results, MergeResult{
+				Branch:    branch,
+				Success:   false,
+				Conflicts: conflicts,
+				Error:     err,
+			})
+		} else {
+			results = append(results, MergeResult{
+				Branch:  branch,
+				Success: true,
+			})
+		}
+	}
+
+	return results, nil
+}

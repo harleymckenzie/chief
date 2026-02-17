@@ -2,6 +2,17 @@
 
 All notable changes to Chief are documented in this file.
 
+## [0.5.0] - 2026-02-17
+
+### Features
+- Add team mode for parallel story execution across multiple Claude workers
+- Add `--team` and `--workers N` CLI flags
+- Add team dashboard view (`w` keybinding) showing worker status and logs
+- Add team settings in settings overlay (`team.enabled`, `team.maxWorkers`)
+- Add story partitioning with round-robin assignment by priority
+- Add worker worktree isolation (each worker gets its own git worktree and branch)
+- Add automatic branch merging when workers complete
+
 ## [0.4.0] - 2026-02-06
 
 ### Features
@@ -54,6 +65,7 @@ Initial release.
 - CLI commands: `chief new`, `chief edit`, `chief status`, `chief list`
 - Homebrew formula and install script
 
+[0.5.0]: https://github.com/MiniCodeMonkey/chief/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/MiniCodeMonkey/chief/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/MiniCodeMonkey/chief/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/MiniCodeMonkey/chief/compare/v0.2.0...v0.3.0

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -60,6 +61,8 @@ func (s *SettingsOverlay) LoadFromConfig(cfg *config.Config) {
 		{Section: "Worktree", Label: "Setup command", Key: "worktree.setup", Type: SettingsItemString, StringVal: cfg.Worktree.Setup},
 		{Section: "On Complete", Label: "Push to remote", Key: "onComplete.push", Type: SettingsItemBool, BoolVal: cfg.OnComplete.Push},
 		{Section: "On Complete", Label: "Create pull request", Key: "onComplete.createPR", Type: SettingsItemBool, BoolVal: cfg.OnComplete.CreatePR},
+		{Section: "Team", Label: "Enable team mode", Key: "team.enabled", Type: SettingsItemBool, BoolVal: cfg.Team.Enabled},
+		{Section: "Team", Label: "Max workers", Key: "team.maxWorkers", Type: SettingsItemString, StringVal: fmt.Sprintf("%d", cfg.Team.MaxWorkers)},
 	}
 	s.selectedIndex = 0
 	s.editing = false
@@ -78,6 +81,12 @@ func (s *SettingsOverlay) ApplyToConfig(cfg *config.Config) {
 			cfg.OnComplete.Push = item.BoolVal
 		case "onComplete.createPR":
 			cfg.OnComplete.CreatePR = item.BoolVal
+		case "team.enabled":
+			cfg.Team.Enabled = item.BoolVal
+		case "team.maxWorkers":
+			if n, err := strconv.Atoi(item.StringVal); err == nil {
+				cfg.Team.MaxWorkers = n
+			}
 		}
 	}
 }

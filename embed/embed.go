@@ -22,6 +22,9 @@ var convertPromptTemplate string
 //go:embed detect_setup_prompt.txt
 var detectSetupPromptTemplate string
 
+//go:embed team_prompt.txt
+var teamPromptTemplate string
+
 // GetPrompt returns the agent prompt with the PRD path substituted.
 func GetPrompt(prdPath string) string {
 	return strings.ReplaceAll(promptTemplate, "{{PRD_PATH}}", prdPath)
@@ -49,4 +52,10 @@ func GetConvertPrompt(prdDir string) string {
 // GetDetectSetupPrompt returns the prompt for detecting project setup commands.
 func GetDetectSetupPrompt() string {
 	return detectSetupPromptTemplate
+}
+
+// GetTeamPrompt returns the team worker prompt with PRD path and assigned stories substituted.
+func GetTeamPrompt(prdPath string, storyDescriptions string) string {
+	result := strings.ReplaceAll(teamPromptTemplate, "{{PRD_PATH}}", prdPath)
+	return strings.ReplaceAll(result, "{{ASSIGNED_STORIES}}", storyDescriptions)
 }

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/minicodemonkey/chief/internal/config"
 	"github.com/minicodemonkey/chief/internal/git"
 	"github.com/minicodemonkey/chief/internal/loop"
@@ -122,6 +124,13 @@ type LaunchEditMsg struct {
 	Name string
 }
 
+// TeamEventMsg wraps a team event for the Bubble Tea model.
+type TeamEventMsg struct {
+	WorkerName string
+	Event      loop.Event
+	Completed  bool
+}
+
 // ViewMode represents which view is currently active.
 type ViewMode int
 
@@ -135,6 +144,7 @@ const (
 	ViewWorktreeSpinner
 	ViewCompletion
 	ViewSettings
+	ViewTeam
 )
 
 // App is the main Bubble Tea model for the Chief TUI.
@@ -194,6 +204,12 @@ type App struct {
 
 	// Settings overlay
 	settingsOverlay *SettingsOverlay
+
+	// Team mode
+	teamManager   *loop.TeamManager
+	teamDashboard *TeamDashboard
+	teamMode      bool
+	maxWorkers    int
 
 	// Completion notification callback
 	onCompletion func(prdName string)
@@ -312,6 +328,20 @@ func NewAppWithOptions(prdPath string, maxIter int) (*App, error) {
 	}, nil
 }
 
+// NewAppWithTeamOptions creates a new App with team mode options.
+func NewAppWithTeamOptions(prdPath string, maxIter int, teamMode bool, maxWorkers int) (*App, error) {
+	app, err := NewAppWithOptions(prdPath, maxIter)
+	if err != nil {
+		return nil, err
+	}
+	app.teamMode = teamMode
+	app.maxWorkers = maxWorkers
+	if teamMode {
+		app.teamDashboard = NewTeamDashboard()
+	}
+	return app, nil
+}
+
 // SetCompletionCallback sets a callback that is called when any PRD completes.
 func (a *App) SetCompletionCallback(fn func(prdName string)) {
 	a.onCompletion = fn
@@ -363,6 +393,20 @@ func (a *App) listenForManagerEvents() tea.Cmd {
 	}
 }
 
+// listenForTeamEvents listens for events from the team manager.
+func (a *App) listenForTeamEvents() tea.Cmd {
+	if a.teamManager == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		event, ok := <-a.teamManager.Events()
+		if !ok {
+			return nil
+		}
+		return TeamEventMsg{WorkerName: event.WorkerName, Event: event.Event, Completed: event.Completed}
+	}
+}
+
 // Update handles messages and updates the model.
 func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -375,6 +419,9 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case LoopEventMsg:
 		return a.handleLoopEvent(msg.PRDName, msg.Event)
+
+	case TeamEventMsg:
+		return a.handleTeamEvent(msg)
 
 	case LoopFinishedMsg:
 		return a.handleLoopFinished(msg.PRDName, msg.Err)
@@ -529,6 +576,19 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return a, nil
 
+		case "w":
+			if a.teamMode {
+				if a.viewMode == ViewTeam {
+					a.viewMode = ViewDashboard
+				} else {
+					if a.teamDashboard != nil {
+						a.teamDashboard.SetSize(a.width, a.height-a.effectiveHeaderHeight()-footerHeight-2)
+					}
+					a.viewMode = ViewTeam
+				}
+			}
+			return a, nil
+
 		// New PRD (opens picker in input mode)
 		case "n":
 			if a.viewMode == ViewDashboard || a.viewMode == ViewLog || a.viewMode == ViewDiff {
@@ -572,6 +632,9 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Loop controls (work in both views)
 		case "s":
 			if a.state == StateReady || a.state == StatePaused || a.state == StateError || a.state == StateStopped {
+				if a.teamMode {
+					return a.startTeam()
+				}
 				return a.startLoop()
 			}
 		case "p":
@@ -645,6 +708,42 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // startLoop starts the agent loop for the current PRD.
 func (a App) startLoop() (tea.Model, tea.Cmd) {
 	return a.startLoopForPRD(a.prdName)
+}
+
+// startTeam starts the team manager with parallel workers.
+func (a App) startTeam() (tea.Model, tea.Cmd) {
+	if a.teamManager != nil {
+		// Already started
+		return a, nil
+	}
+
+	cfg := a.config
+	maxWorkers := a.maxWorkers
+	if maxWorkers <= 0 && cfg != nil && cfg.Team.MaxWorkers > 0 {
+		maxWorkers = cfg.Team.MaxWorkers
+	}
+
+	tm := loop.NewTeamManager(a.prdPath, a.prdName, a.baseDir, a.manager, cfg, maxWorkers)
+	a.teamManager = tm
+
+	// Start in background
+	ctx := context.Background()
+	if err := tm.Start(ctx); err != nil {
+		a.lastActivity = "Team start error: " + err.Error()
+		a.teamManager = nil
+		return a, nil
+	}
+
+	a.state = StateRunning
+	a.startTime = time.Now()
+	a.lastActivity = fmt.Sprintf("Started team with %d workers", tm.WorkerCount())
+
+	// Update team dashboard
+	if a.teamDashboard != nil {
+		a.teamDashboard.UpdateWorkers(tm.GetWorkers())
+	}
+
+	return a, tea.Batch(a.listenForTeamEvents(), a.listenForManagerEvents())
 }
 
 // startLoopForPRD starts the agent loop for a specific PRD.
@@ -909,6 +1008,51 @@ func (a App) handleLoopFinished(prdName string, err error) (tea.Model, tea.Cmd) 
 	return a, nil
 }
 
+// handleTeamEvent handles events from team workers.
+func (a App) handleTeamEvent(msg TeamEventMsg) (tea.Model, tea.Cmd) {
+	// Route event to team dashboard
+	if a.teamDashboard != nil {
+		a.teamDashboard.AddWorkerEvent(msg.WorkerName, msg.Event)
+		if a.teamManager != nil {
+			a.teamDashboard.UpdateWorkers(a.teamManager.GetWorkers())
+		}
+	}
+
+	// Update activity
+	switch msg.Event.Type {
+	case loop.EventToolStart:
+		a.lastActivity = fmt.Sprintf("[%s] %s", msg.WorkerName, msg.Event.Tool)
+	case loop.EventStoryStarted:
+		a.lastActivity = fmt.Sprintf("[%s] Working on: %s", msg.WorkerName, msg.Event.StoryID)
+	case loop.EventComplete:
+		a.lastActivity = fmt.Sprintf("[%s] Completed assigned stories", msg.WorkerName)
+	case loop.EventError:
+		if msg.Event.Err != nil {
+			a.lastActivity = fmt.Sprintf("[%s] Error: %s", msg.WorkerName, msg.Event.Err.Error())
+		}
+	}
+
+	// Check if all workers are done
+	if a.teamManager != nil && a.teamManager.AllComplete() {
+		a.state = StateComplete
+		a.lastActivity = "All workers complete!"
+		if a.onCompletion != nil {
+			a.onCompletion(a.prdName)
+		}
+	}
+
+	// Reload PRD
+	if p, err := prd.LoadPRD(a.prdPath); err == nil {
+		a.prd = p
+	}
+
+	if a.tabBar != nil {
+		a.tabBar.Refresh()
+	}
+
+	return a, a.listenForTeamEvents()
+}
+
 // View renders the TUI.
 func (a App) View() string {
 	switch a.viewMode {
@@ -928,6 +1072,8 @@ func (a App) View() string {
 		return a.renderCompletionView()
 	case ViewSettings:
 		return a.renderSettingsView()
+	case ViewTeam:
+		return a.renderTeamView()
 	default:
 		return a.renderDashboard()
 	}
@@ -1267,6 +1413,58 @@ func (a *App) renderCompletionView() string {
 func (a *App) renderSettingsView() string {
 	a.settingsOverlay.SetSize(a.width, a.height)
 	return a.settingsOverlay.Render()
+}
+
+// renderTeamView renders the team dashboard view.
+func (a *App) renderTeamView() string {
+	if a.width == 0 || a.height == 0 {
+		return "Loading..."
+	}
+
+	header := a.renderTeamHeader()
+	footer := a.renderFooter()
+
+	contentHeight := a.height - a.effectiveHeaderHeight() - footerHeight - 2
+	if a.teamDashboard != nil {
+		a.teamDashboard.SetSize(a.width-2, contentHeight)
+	}
+
+	var content string
+	if a.teamDashboard != nil {
+		content = a.teamDashboard.Render()
+	} else {
+		content = lipgloss.NewStyle().Foreground(MutedColor).Render("Team mode not active")
+	}
+
+	return lipgloss.JoinVertical(lipgloss.Left, header, content, footer)
+}
+
+// renderTeamHeader renders the header for the team view.
+func (a *App) renderTeamHeader() string {
+	brand := headerStyle.Render("chief")
+
+	viewIndicator := lipgloss.NewStyle().
+		Foreground(PrimaryColor).
+		Bold(true).
+		Render("[Team View]")
+
+	stateStyle := GetStateStyle(a.state)
+	state := stateStyle.Render(fmt.Sprintf("[%s]", a.state.String()))
+
+	workerInfo := ""
+	if a.teamManager != nil {
+		workerInfo = SubtitleStyle.Render(fmt.Sprintf("Workers: %d", a.teamManager.WorkerCount()))
+	}
+
+	leftPart := lipgloss.JoinHorizontal(lipgloss.Center, brand, "  ", viewIndicator, "  ", state)
+	rightPart := workerInfo
+
+	spacing := strings.Repeat(" ", max(0, a.width-lipgloss.Width(leftPart)-lipgloss.Width(rightPart)-2))
+	headerLine := lipgloss.JoinHorizontal(lipgloss.Center, leftPart, spacing, rightPart)
+
+	border := DividerStyle.Render(strings.Repeat("─", a.width))
+
+	return lipgloss.JoinVertical(lipgloss.Left, headerLine, border)
 }
 
 // handleSettingsKeys handles keyboard input for the settings overlay.

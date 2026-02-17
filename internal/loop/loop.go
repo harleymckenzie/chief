@@ -48,7 +48,8 @@ type Loop struct {
 	mu          sync.Mutex
 	stopped     bool
 	paused      bool
-	retryConfig RetryConfig
+	retryConfig      RetryConfig
+	assignedStoryIDs []string // When set, only check these stories for completion
 }
 
 // NewLoop creates a new Loop instance.
@@ -162,7 +163,7 @@ func (l *Loop) Run(ctx context.Context) error {
 			return err
 		}
 
-		if p.AllComplete() {
+		if l.isComplete(p) {
 			l.events <- Event{
 				Type:      EventComplete,
 				Iteration: currentIter,
@@ -448,4 +449,39 @@ func (l *Loop) DisableRetry() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.retryConfig.Enabled = false
+}
+
+// SetAssignedStories sets the story IDs that this loop is responsible for.
+// When set, completion is checked only against these stories instead of all stories.
+func (l *Loop) SetAssignedStories(storyIDs []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.assignedStoryIDs = storyIDs
+}
+
+// isComplete checks if the loop's assigned work is done.
+// If assignedStoryIDs is set, only checks those stories.
+// Otherwise, checks all stories (AllComplete).
+func (l *Loop) isComplete(p *prd.PRD) bool {
+	l.mu.Lock()
+	ids := l.assignedStoryIDs
+	l.mu.Unlock()
+
+	if len(ids) == 0 {
+		return p.AllComplete()
+	}
+
+	// Build a set of assigned IDs
+	assigned := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		assigned[id] = true
+	}
+
+	// Check if all assigned stories pass
+	for _, story := range p.UserStories {
+		if assigned[story.ID] && !story.Passes {
+			return false
+		}
+	}
+	return true
 }

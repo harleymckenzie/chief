@@ -26,6 +26,10 @@ chief new
 
 # Launch the TUI and press 's' to start
 chief
+
+# Run in team mode with parallel workers
+chief --team
+chief --team --workers 4
 ```
 
 Chief runs Claude in a [Ralph Wiggum loop](https://ghuntley.com/ralph/): each iteration starts with a fresh context window, but progress is persisted between runs. This lets Claude work through large projects without hitting context limits.
@@ -37,6 +41,26 @@ Chief runs Claude in a [Ralph Wiggum loop](https://ghuntley.com/ralph/): each it
 3. **One commit per task** — clean git history, easy to review
 
 See the [documentation](https://minicodemonkey.github.io/chief/concepts/how-it-works) for details.
+
+## Team Mode
+
+Team mode splits your PRD stories across parallel Claude workers, each running in its own git worktree. This lets Chief work on multiple tasks simultaneously rather than one at a time.
+
+**Enable team mode:**
+
+- CLI flag: `--team`
+- Config: `team.enabled: true` in `.chief/config.yaml`
+
+**Worker count:**
+
+- CLI flag: `--workers N`
+- Config: `team.maxWorkers: N` in `.chief/config.yaml`
+- Default: auto — the lesser of the number of incomplete stories and 4
+
+**TUI shortcuts:**
+
+- Press `w` to toggle the team dashboard, which shows each worker's status and live logs
+- Press `,` to open settings, where team options are configurable
 
 ## Requirements
 

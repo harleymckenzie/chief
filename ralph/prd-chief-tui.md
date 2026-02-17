@@ -434,7 +434,6 @@ The core value proposition: transform a PRD into working code with minimal human
 - **Settings persistence**: CLI flags are sufficient; no config file
 - **Cost tracking**: Not tracking API usage or costs in v1
 - **Web UI**: Terminal-only for v1
-- **Team/multiplayer mode**: Single user only
 - **Subagent monitoring**: Not tracking Task tool spawns in v1
 - **Automatic retry on error**: User decides whether to retry; loop stops on error
 

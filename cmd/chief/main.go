@@ -29,6 +29,8 @@ type TUIOptions struct {
 	Merge         bool
 	Force         bool
 	NoRetry       bool
+	Team          bool // Enable team mode
+	Workers       int  // Number of workers (0 = auto)
 }
 
 func main() {
@@ -147,6 +149,37 @@ func parseTUIFlags() *TUIOptions {
 			opts.Force = true
 		case arg == "--no-retry":
 			opts.NoRetry = true
+		case arg == "--team":
+			opts.Team = true
+		case arg == "--workers":
+			if i+1 < len(os.Args) {
+				i++
+				n, err := strconv.Atoi(os.Args[i])
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error: invalid value for --workers: %s\n", os.Args[i])
+					os.Exit(1)
+				}
+				if n < 1 {
+					fmt.Fprintf(os.Stderr, "Error: --workers must be at least 1\n")
+					os.Exit(1)
+				}
+				opts.Workers = n
+			} else {
+				fmt.Fprintf(os.Stderr, "Error: --workers requires a value\n")
+				os.Exit(1)
+			}
+		case strings.HasPrefix(arg, "--workers="):
+			val := strings.TrimPrefix(arg, "--workers=")
+			n, err := strconv.Atoi(val)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: invalid value for --workers: %s\n", val)
+				os.Exit(1)
+			}
+			if n < 1 {
+				fmt.Fprintf(os.Stderr, "Error: --workers must be at least 1\n")
+				os.Exit(1)
+			}
+			opts.Workers = n
 		case arg == "--max-iterations" || arg == "-n":
 			// Next argument should be the number
 			if i+1 < len(os.Args) {
@@ -348,7 +381,29 @@ func runTUIWithOptions(opts *TUIOptions) {
 		fmt.Println("Conversion complete.")
 	}
 
-	app, err := tui.NewAppWithOptions(prdPath, opts.MaxIterations)
+	// Load config for team mode check
+	cwd, _ := os.Getwd()
+	cfg, _ := config.Load(cwd)
+
+	var app *tui.App
+	// Check if team mode should be enabled (CLI flag or config)
+	teamMode := opts.Team
+	workers := opts.Workers
+	if !teamMode {
+		// Check config for team.enabled
+		if cfg != nil && cfg.Team.Enabled {
+			teamMode = true
+		}
+	}
+	if workers == 0 && cfg != nil && cfg.Team.MaxWorkers > 0 {
+		workers = cfg.Team.MaxWorkers
+	}
+
+	if teamMode {
+		app, err = tui.NewAppWithTeamOptions(prdPath, opts.MaxIterations, true, workers)
+	} else {
+		app, err = tui.NewAppWithOptions(prdPath, opts.MaxIterations)
+	}
 	if err != nil {
 		// Check if this is a missing PRD file error
 		if os.IsNotExist(err) || strings.Contains(err.Error(), "no such file") {
@@ -458,6 +513,8 @@ Global Options:
   --verbose                 Show raw Claude output in log
   --merge                   Auto-merge progress on conversion conflicts
   --force                   Auto-overwrite on conversion conflicts
+  --team                    Enable team mode (parallel workers)
+  --workers N               Set number of workers (default: auto)
   --help, -h                Show this help message
   --version, -v             Show version number
 

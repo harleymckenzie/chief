@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/minicodemonkey/chief/internal/loop"
 	"github.com/minicodemonkey/chief/internal/prd"
 )
 
@@ -146,9 +147,31 @@ func (a *App) renderHeader() string {
 	elapsed := a.GetElapsedTime()
 	elapsedStr := SubtitleStyle.Render(fmt.Sprintf("Time: %s", formatDuration(elapsed)))
 
+	// Team worker count (if in team mode)
+	var teamInfo string
+	if a.teamManager != nil {
+		workers := a.teamManager.GetWorkers()
+		running := 0
+		complete := 0
+		for _, w := range workers {
+			switch w.State {
+			case loop.WorkerStateRunning:
+				running++
+			case loop.WorkerStateComplete:
+				complete++
+			}
+		}
+		teamInfo = lipgloss.NewStyle().Foreground(PrimaryColor).Bold(true).Render(
+			fmt.Sprintf("Workers: %d/%d", complete, len(workers)),
+		)
+	}
+
 	// Combine elements
 	leftPart := lipgloss.JoinHorizontal(lipgloss.Center, brand, "  ", state)
 	rightPart := lipgloss.JoinHorizontal(lipgloss.Center, iteration, "  ", elapsedStr)
+	if teamInfo != "" {
+		rightPart = lipgloss.JoinHorizontal(lipgloss.Center, teamInfo, "  ", rightPart)
+	}
 
 	// Create the full header line with proper spacing
 	spacing := strings.Repeat(" ", max(0, a.width-lipgloss.Width(leftPart)-lipgloss.Width(rightPart)-2))

@@ -44,18 +44,19 @@ func (s LoopState) String() string {
 
 // LoopInstance represents a single loop with its metadata.
 type LoopInstance struct {
-	Name        string
-	PRDPath     string
-	WorktreeDir string // Working directory for this PRD (empty = project root)
-	Branch      string // Git branch for this PRD (empty = current branch)
-	Loop        *Loop
-	State       LoopState
-	Iteration   int
-	StartTime   time.Time
-	Error       error
-	ctx         context.Context
-	cancel      context.CancelFunc
-	mu          sync.Mutex
+	Name         string
+	PRDPath      string
+	WorktreeDir  string // Working directory for this PRD (empty = project root)
+	Branch       string // Git branch for this PRD (empty = current branch)
+	CustomPrompt string // Custom prompt override (empty = use embedded prompt)
+	Loop         *Loop
+	State        LoopState
+	Iteration    int
+	StartTime    time.Time
+	Error        error
+	ctx          context.Context
+	cancel       context.CancelFunc
+	mu           sync.Mutex
 }
 
 // ManagerEvent represents an event from any managed loop.
@@ -176,6 +177,28 @@ func (m *Manager) RegisterWithWorktree(name, prdPath, worktreeDir, branch string
 	return nil
 }
 
+// RegisterWithPrompt registers a PRD with worktree metadata and a custom prompt (does not start it).
+// Used by TeamManager to register worker loops with pre-assigned story prompts.
+func (m *Manager) RegisterWithPrompt(name, prdPath, worktreeDir, branch, customPrompt string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, exists := m.instances[name]; exists {
+		return fmt.Errorf("PRD %s is already registered", name)
+	}
+
+	m.instances[name] = &LoopInstance{
+		Name:         name,
+		PRDPath:      prdPath,
+		WorktreeDir:  worktreeDir,
+		Branch:       branch,
+		CustomPrompt: customPrompt,
+		State:        LoopStateReady,
+	}
+
+	return nil
+}
+
 // Unregister removes a PRD from the manager (stops it first if running).
 func (m *Manager) Unregister(name string) error {
 	m.mu.Lock()
@@ -215,7 +238,9 @@ func (m *Manager) Start(name string) error {
 	}
 
 	// Create a new loop instance, using worktree-aware constructor if WorktreeDir is set
-	if instance.WorktreeDir != "" {
+	if instance.CustomPrompt != "" {
+		instance.Loop = NewLoopWithWorkDir(instance.PRDPath, instance.WorktreeDir, instance.CustomPrompt, m.maxIter)
+	} else if instance.WorktreeDir != "" {
 		prompt := embed.GetPrompt(instance.PRDPath)
 		instance.Loop = NewLoopWithWorkDir(instance.PRDPath, instance.WorktreeDir, prompt, m.maxIter)
 	} else {
@@ -441,14 +466,15 @@ func (m *Manager) GetInstance(name string) *LoopInstance {
 
 	// Return a copy to avoid race conditions
 	return &LoopInstance{
-		Name:        instance.Name,
-		PRDPath:     instance.PRDPath,
-		WorktreeDir: instance.WorktreeDir,
-		Branch:      instance.Branch,
-		State:       instance.State,
-		Iteration:   instance.Iteration,
-		StartTime:   instance.StartTime,
-		Error:       instance.Error,
+		Name:         instance.Name,
+		PRDPath:      instance.PRDPath,
+		WorktreeDir:  instance.WorktreeDir,
+		Branch:       instance.Branch,
+		CustomPrompt: instance.CustomPrompt,
+		State:        instance.State,
+		Iteration:    instance.Iteration,
+		StartTime:    instance.StartTime,
+		Error:        instance.Error,
 	}
 }
 
@@ -461,14 +487,15 @@ func (m *Manager) GetAllInstances() []*LoopInstance {
 	for _, instance := range m.instances {
 		instance.mu.Lock()
 		copy := &LoopInstance{
-			Name:        instance.Name,
-			PRDPath:     instance.PRDPath,
-			WorktreeDir: instance.WorktreeDir,
-			Branch:      instance.Branch,
-			State:       instance.State,
-			Iteration:   instance.Iteration,
-			StartTime:   instance.StartTime,
-			Error:       instance.Error,
+			Name:         instance.Name,
+			PRDPath:      instance.PRDPath,
+			WorktreeDir:  instance.WorktreeDir,
+			Branch:       instance.Branch,
+			CustomPrompt: instance.CustomPrompt,
+			State:        instance.State,
+			Iteration:    instance.Iteration,
+			StartTime:    instance.StartTime,
+			Error:        instance.Error,
 		}
 		instance.mu.Unlock()
 		result = append(result, copy)

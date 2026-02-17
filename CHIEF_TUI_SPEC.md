@@ -17,7 +17,7 @@ Chief is an autonomous agent loop that orchestrates Claude Code to work through 
 
 - Branch management (removed - let users handle git themselves)
 - Headless/CI mode (not needed for v1)
-- Settings persistence (CLI flags are sufficient)
+- Settings persistence (CLI flags are sufficient for single-worker mode)
 
 ## Technology Choice: Go + Bubble Tea
 
@@ -51,6 +51,9 @@ chief/
 │   ├── loop/
 │   │   ├── loop.go              # Core loop (~80 lines)
 │   │   └── parser.go            # Parse stream-json → events
+│   ├── team/
+│   │   ├── manager.go           # TeamManager: orchestrates parallel workers
+│   │   └── worker.go            # Worker struct, worktree setup, merge
 │   ├── prd/
 │   │   ├── types.go             # PRD structs
 │   │   ├── loader.go            # Load, watch, list PRDs from .chief/prds/
@@ -60,6 +63,7 @@ chief/
 │   ├── tui/
 │   │   ├── app.go               # Main Bubble Tea model
 │   │   ├── dashboard.go         # Dashboard view (tasks + details)
+│   │   ├── team.go              # Team dashboard view (workers + log)
 │   │   ├── log.go               # Pretty log viewer
 │   │   ├── picker.go            # PRD picker modal
 │   │   └── styles.go            # Lip Gloss styles
@@ -216,6 +220,13 @@ const (
     Complete                // All stories done (<chief-complete/>)
     MaxIterationsReached
     Error
+
+    // Team mode events
+    EventTeamWorkerStarted  // A worker has begun its loop
+    EventTeamWorkerComplete // A worker finished all assigned stories
+    EventTeamMerging        // Merge phase has started
+    EventTeamMergeComplete  // All worker branches merged successfully
+    EventTeamMergeConflict  // A merge conflict was detected (requires user action)
 )
 
 type Event struct {
@@ -276,6 +287,204 @@ The entire system is:
 3. A TUI that displays progress
 4. A loop that keeps invoking Claude until done
 
+## Team Mode
+
+Team mode runs multiple parallel workers against a single PRD, partitioning stories across workers so independent stories can be implemented concurrently.
+
+### TeamManager
+
+`TeamManager` orchestrates a fixed pool of workers, each running an independent agent loop in its own git worktree. It sits above the existing `Loop` abstraction and multiplexes `ManagerEvent` streams from each worker into a unified `TeamEvent` stream for the TUI.
+
+```go
+// internal/team/manager.go
+
+type TeamManager struct {
+    prdPath    string
+    numWorkers int
+    workers    []*Worker
+    events     chan TeamEvent
+}
+
+// Worker represents a single parallel agent loop
+type Worker struct {
+    ID        int
+    State     WorkerState
+    Stories   []string   // Story IDs assigned to this worker
+    Loop      *loop.Loop
+    Worktree  string     // Absolute path to worktree
+    Branch    string     // git branch name
+    events    chan loop.Event
+}
+
+type WorkerState int
+
+const (
+    WorkerReady    WorkerState = iota
+    WorkerRunning
+    WorkerComplete
+    WorkerError
+)
+
+// TeamEvent wraps a ManagerEvent with worker identification
+type TeamEvent struct {
+    WorkerID int
+    Event    loop.Event
+}
+
+// Run starts all workers in parallel and fans their events into the
+// shared TeamEvent channel. Returns when all workers finish or ctx cancels.
+func (m *TeamManager) Run(ctx context.Context) error {
+    m.partitionStories()
+
+    var wg sync.WaitGroup
+    for _, w := range m.workers {
+        wg.Add(1)
+        go func(w *Worker) {
+            defer wg.Done()
+            m.runWorker(ctx, w)
+        }(w)
+    }
+
+    wg.Wait()
+    return m.merge(ctx)
+}
+```
+
+### Story Partitioning
+
+Stories are distributed across workers using round-robin, prioritising stories already in-progress before distributing pending stories by priority order.
+
+```
+Stories:  US-001(P1) US-002(P1) US-003(P2) US-004(P2) US-005(P3)
+Workers:  3
+
+Round-robin assignment:
+  Worker-1 → US-001, US-004
+  Worker-2 → US-002, US-005
+  Worker-3 → US-003
+```
+
+**Partitioning rules:**
+1. Stories with `inProgress: true` are assigned first, preserving their worker affinity where possible
+2. Remaining `passes: false` stories are sorted by priority (ascending) then distributed round-robin
+3. Completed stories (`passes: true`) are skipped — they require no worker assignment
+
+### Worker Worktrees
+
+Each worker operates in an isolated git worktree so file changes do not conflict:
+
+```
+.chief/
+└── worktrees/
+    ├── {prd}-worker-1/    # Worker 1 worktree
+    ├── {prd}-worker-2/    # Worker 2 worktree
+    └── {prd}-worker-3/    # Worker 3 worktree
+```
+
+**Branch naming:** `chief/{prd}-worker-{N}`
+
+Example for a PRD named `auth` with 3 workers:
+```
+Worktrees:  .chief/worktrees/auth-worker-1/
+            .chief/worktrees/auth-worker-2/
+            .chief/worktrees/auth-worker-3/
+Branches:   chief/auth-worker-1
+            chief/auth-worker-2
+            chief/auth-worker-3
+```
+
+Worktrees are created from the current HEAD before workers start and cleaned up after a successful merge.
+
+### TeamEvent Types
+
+Team mode introduces additional parser event types that are emitted around the worker lifecycle and merge phase:
+
+```go
+const (
+    // Existing single-worker events (IterationStart, AssistantText, etc.) ...
+
+    // Team-specific events
+    EventTeamWorkerStarted    // A worker has begun its loop
+    EventTeamWorkerComplete   // A worker finished all assigned stories
+    EventTeamMerging          // Merge phase has started
+    EventTeamMergeComplete    // All worker branches merged successfully
+    EventTeamMergeConflict    // A merge conflict was detected (requires user action)
+)
+```
+
+`TeamEvent` carries the originating `WorkerID` alongside the underlying `loop.Event`, so the TUI can route log lines to the correct worker panel.
+
+---
+
+## Team Dashboard
+
+The team dashboard replaces the main dashboard when `--team` mode is active. It provides a live overview of all workers and lets the user inspect any individual worker's log stream.
+
+### Layout
+
+Two-panel layout — worker list on the left, selected worker log on the right:
+
+```
+╭─────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│  chief                                               ● RUNNING  Team  3 workers  00:08:14              │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+╭─ Workers ──────────────────────╮ ╭─ Worker 1 Log ─────────────────────────────────────────────────────╮
+│                                │ │                                                                     │
+│  1  ● Running   US-001 US-004  │ │  Reading prd.json to find the next task...                          │
+│  2  ● Running   US-002 US-005  │ │                                                                     │
+│  3  ○ Ready     US-003         │ │  ┌─────────────────────────────────────────────────────────────┐    │
+│                                │ │  │  ✏️  Edit  src/auth/login.ts                                │    │
+│                                │ │  └─────────────────────────────────────────────────────────────┘    │
+│                                │ │                                                                     │
+│                                │ │  Typecheck is clean. Marking US-001 complete.                       │
+│                                │ │                                                                     │
+│                                │ │  ┌─────────────────────────────────────────────────────────────┐    │
+│                                │ │  │  ✏️  Edit  .chief/prds/auth/prd.json                        │    │
+│                                │ │  └─────────────────────────────────────────────────────────────┘    │
+│                                │ │                                                                     │
+│                                │ │  ▌                                                                   │
+│                                │ │                                                                     │
+│  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━  │ │                                                                     │
+│  1 of 5 complete           20% │ │                                                                     │
+╰────────────────────────────────╯ ╰─────────────────────────────────────────────────────────────────────╯
+
+  p Pause   x Stop   w Team/Dashboard   1-9 Select worker   ? Help                         auth   q Quit
+```
+
+### Worker List Panel (left, 30%)
+
+Each row displays:
+- Worker number
+- Status icon and label (`● Running`, `✓ Complete`, `○ Ready`, `✗ Error`)
+- Space-separated list of assigned story IDs
+
+The selected worker row is highlighted. Workers can be selected by pressing their number key (`1`–`9`).
+
+**Worker status icons:**
+
+| Icon | State | Color |
+|------|-------|-------|
+| `●` | Running | Cyan |
+| `✓` | Complete | Green |
+| `○` | Ready | Muted gray |
+| `✗` | Error | Red |
+
+The bottom of the left panel shows an aggregate progress bar and `N of M complete` count covering all stories across all workers.
+
+### Worker Log Panel (right, 70%)
+
+Displays the streaming log for the currently selected worker — identical in format to the single-worker Log View (tool cards, assistant text, etc.). Switches instantly when a different worker is selected.
+
+### Navigation
+
+| Key | Action |
+|-----|--------|
+| `1`–`9` | Select worker by number |
+| `w` | Toggle between team dashboard and main dashboard |
+
+---
+
 ## File Structure
 
 When Chief runs in a project:
@@ -283,19 +492,23 @@ When Chief runs in a project:
 ```
 your-project/
 ├── .chief/
-│   └── prds/
-│       ├── main/                 # Default PRD
-│       │   ├── prd.md            # Human-readable PRD (from `chief new`)
-│       │   ├── prd.json          # Machine-readable PRD (auto-generated from prd.md)
-│       │   ├── progress.md       # Human-readable progress log
-│       │   └── claude.log        # Raw Claude output
-│       ├── auth/                 # Additional PRD
-│       │   ├── prd.md
-│       │   ├── prd.json
-│       │   ├── progress.md
-│       │   └── claude.log
-│       └── api/                  # Another PRD
-│           └── ...
+│   ├── prds/
+│   │   ├── main/                 # Default PRD
+│   │   │   ├── prd.md            # Human-readable PRD (from `chief new`)
+│   │   │   ├── prd.json          # Machine-readable PRD (auto-generated from prd.md)
+│   │   │   ├── progress.md       # Human-readable progress log
+│   │   │   └── claude.log        # Raw Claude output
+│   │   ├── auth/                 # Additional PRD
+│   │   │   ├── prd.md
+│   │   │   ├── prd.json
+│   │   │   ├── progress.md
+│   │   │   └── claude.log
+│   │   └── api/                  # Another PRD
+│   │       └── ...
+│   └── worktrees/                # Team mode worker worktrees (created on demand)
+│       ├── auth-worker-1/        # Worktree for PRD "auth", worker 1
+│       ├── auth-worker-2/
+│       └── auth-worker-3/
 ├── src/
 └── ...
 ```
@@ -354,6 +567,8 @@ chief edit auth            # Edit specific PRD
 chief --max-iterations 40  # Iteration limit (default: 10)
 chief --no-sound           # Disable completion sound
 chief --verbose            # Show raw Claude output in log
+chief --team               # Enable team mode (parallel workers)
+chief --workers 3          # Number of parallel workers (default: 3, requires --team)
 
 # Note: One iteration = one Claude invocation = typically one story.
 # If you have 15 stories, set --max-iterations to at least 15.
@@ -364,6 +579,38 @@ chief status               # Print current progress for default PRD
 chief status auth          # Print progress for specific PRD
 chief list                 # List all PRDs in .chief/prds/
 ```
+
+## Settings
+
+Chief uses CLI flags as the primary configuration mechanism. For persistent per-project settings, an optional `.chief/config.toml` file is supported. CLI flags always take precedence over the config file.
+
+### Available Settings
+
+| Setting | CLI Flag | Default | Description |
+|---------|----------|---------|-------------|
+| `max_iterations` | `--max-iterations` | `10` | Maximum Claude invocations per run |
+| `no_sound` | `--no-sound` | `false` | Disable completion chime |
+| `verbose` | `--verbose` | `false` | Show raw Claude output in log |
+| `team.enabled` | `--team` | `false` | Enable parallel team mode |
+| `team.max_workers` | `--workers` | `3` | Number of parallel workers (team mode only) |
+
+### Example config file
+
+```toml
+# .chief/config.toml
+
+max_iterations = 20
+no_sound       = false
+verbose        = false
+
+[team]
+enabled     = false
+max_workers = 3
+```
+
+The config file is optional. If absent, Chief falls back entirely to CLI flags and built-in defaults.
+
+---
 
 ## Auto-Conversion
 
@@ -694,8 +941,9 @@ Modal showing all keyboard shortcuts. Toggle with `?` key.
                 │   Views                                                              │
                 │   ─────                             Scrolling (Log View)             │
                 │   t   Toggle log view               ─────────────────────            │
-                │   l   PRD picker                    Ctrl+D   Page down               │
-                │   ?   This help                     Ctrl+U   Page up                 │
+                │   w   Team dashboard                Ctrl+D   Page down               │
+                │   l   PRD picker                    Ctrl+U   Page up                 │
+                │   ?   This help                                                      │
                 │                                                                      │
                 │   General                                                            │
                 │   ───────                                                            │
@@ -869,6 +1117,7 @@ Graceful degradation for narrower terminals — single column layout.
 | `r` | Refresh (reload PRD file) |
 | `l` | Open loop/PRD picker |
 | `t` | Toggle log view |
+| `w` | Toggle team dashboard view |
 | `↑/k` | Previous task |
 | `↓/j` | Next task |
 | `Tab` | Switch panel focus |
@@ -1227,7 +1476,17 @@ curl -fsSL https://raw.githubusercontent.com/MiniCodeMonkey/chief/refs/heads/mai
 - [ ] `chief status` quick command
 - [ ] `chief list` quick command
 
-### Phase 5: Distribution
+### Phase 5: Team Mode
+
+- [ ] `TeamManager` with round-robin story partitioning
+- [ ] Worktree creation and cleanup (`chief/{prd}-worker-{N}`)
+- [ ] Team event types and fan-in multiplexer
+- [ ] Team dashboard TUI (worker list + per-worker log)
+- [ ] Post-run merge and conflict detection
+- [ ] `--team` and `--workers` CLI flags
+- [ ] `team.enabled` / `team.max_workers` config file support
+
+### Phase 6: Distribution
 
 - [ ] goreleaser config
 - [ ] Homebrew formula
@@ -1559,4 +1818,4 @@ DESCRIPTION
 - Git integration (show commits made during session)
 - Diff preview (show pending changes)
 - Web UI (optional browser-based dashboard)
-- Team mode (multiple users watching same session)
+- Collaborative watch mode (multiple users observing the same running session)
